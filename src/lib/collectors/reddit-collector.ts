@@ -1,82 +1,78 @@
-import { fetchRedditJson } from "./reddit-fetch";
+import { fetchRedditRss, type RedditRssEntry } from "./reddit-fetch";
 import { cleanStoryContent } from "../utils/text";
 import { logger } from "../utils/logger";
 import type { Category, Collector, RawStory } from "./types";
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
-// --- Minimal typing for the slice of Reddit's listing JSON we actually use ---
-interface RedditPostData {
-  id: string;
-  name: string; // "t3_xxxxx" — the fullname, used as sourceId
-  title: string;
-  author: string;
-  selftext: string;
-  selftext_html: string | null;
-  permalink: string;
-  url: string;
-  created_utc: number;
-  score: number;
-  num_comments: number;
-  removed_by_category: string | null;
-  is_self: boolean;
-  stickied: boolean;
-  over_18: boolean;
+/** Decodes the HTML entities Reddit's RSS feed double-escapes (e.g. &amp;#39;). */
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/&amp;#39;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;quot;/g, '"')
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;amp;/g, "&")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#32;/g, " ");
 }
 
-interface RedditListing {
-  data: {
-    children: Array<{ data: RedditPostData }>;
-  };
+/**
+ * Reddit's RSS content field wraps the real post body in an SC_OFF/SC_ON
+ * comment pair, then appends a "submitted by /u/x [link] [comments]"
+ * footer starting at "<!-- SC_ON -->". Cut everything from that marker
+ * onward, decode entities, then strip remaining HTML tags.
+ */
+function stripRedditFooterAndHtml(html: string): string {
+  const footerIndex = html.indexOf("<!-- SC_ON -->");
+  const body = footerIndex !== -1 ? html.slice(0, footerIndex) : html;
+
+  return decodeHtmlEntities(body)
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function toRawStory(
-  post: RedditPostData,
+  entry: RedditRssEntry,
   subreddit: string,
   category: Category
 ): RawStory {
   return {
-    sourceId: post.name,
+    sourceId: entry.id,
     source: "reddit",
     sourceName: subreddit,
     category,
-    title: post.title,
-    author: post.author,
-    url: `https://www.reddit.com${post.permalink}`,
-    content: cleanStoryContent(post.selftext || ""),
-    createdAt: new Date(post.created_utc * 1000).toISOString(),
-    score: post.score,
-    numComments: post.num_comments,
-    raw: post,
+    title: decodeHtmlEntities(entry.title),
+    author: entry.author,
+    url: entry.link,
+    content: cleanStoryContent(stripRedditFooterAndHtml(entry.contentHtml)),
+    createdAt: new Date(entry.publishedAt).toISOString(),
+    // Reddit's RSS feed does not expose upvote score or comment count —
+    // both fields are dropped from collection per product decision.
+    // Downstream ranking should rely on the AI-generated scores instead.
+    raw: entry,
   };
 }
 
-/**
- * Fetches one listing endpoint and returns raw post data. Filtering
- * (removed/deleted/stickied/non-text) happens in the pipeline's filter
- * stage, NOT here — collectors stay dumb on purpose so filter logic lives
- * in exactly one place and is easy to test/adjust without touching every
- * collector.
- */
 async function fetchListing(
   subreddit: string,
   listing: "new" | "top",
   params: string
-): Promise<RedditPostData[]> {
-  const url = `https://www.reddit.com/r/${subreddit}/${listing}.json?${params}`;
-  const json = await fetchRedditJson<RedditListing>(url);
-  if (!json) return [];
-  return json.data.children.map((c) => c.data);
+): Promise<RedditRssEntry[]> {
+  const url = `https://old.reddit.com/r/${subreddit}/${listing}/.rss${params ? `?${params}` : ""}`;
+  const entries = await fetchRedditRss(url);
+  return entries || [];
 }
 
 /**
- * Creates a Reddit collector for a single subreddit.
- *
- * Strategy (per the "past week, new + top" decision): fetch `new` (up to
- * 100, filtered client-side to last 7 days since Reddit doesn't time-bound
- * that listing) and `top?t=week` (already time-bounded by Reddit), then
- * de-dupe the union by post fullname before returning — a post ranking
- * highly can appear in both listings.
+ * Creates a Reddit collector for a single subreddit, fetching via RSS
+ * (the only viable unauthenticated path since Reddit killed .json access
+ * on May 30, 2026). Strategy unchanged from the JSON version: fetch
+ * `new` (filtered client-side to last 7 days) and `top?t=week`, then
+ * de-dupe the union by post fullname.
  */
 export function createRedditCollector(
   subreddit: string,
@@ -86,29 +82,27 @@ export function createRedditCollector(
     name: `reddit:${subreddit}`,
     category,
     async collect(): Promise<RawStory[]> {
-      const [newPosts, topPosts] = await Promise.all([
-        fetchListing(subreddit, "new", "limit=100"),
-        fetchListing(subreddit, "top", "t=week&limit=100"),
-      ]);
+      const newEntries = await fetchListing(subreddit, "new", "");
+      const topEntries = await fetchListing(subreddit, "top", "t=week");
 
       const cutoff = Date.now() - SEVEN_DAYS_MS;
-      const recentNew = newPosts.filter(
-        (p) => p.created_utc * 1000 >= cutoff
+      const recentNew = newEntries.filter(
+        (e) => new Date(e.publishedAt).getTime() >= cutoff
       );
 
-      const byId = new Map<string, RedditPostData>();
-      for (const post of [...recentNew, ...topPosts]) {
-        byId.set(post.name, post);
+      const byId = new Map<string, RedditRssEntry>();
+      for (const entry of [...recentNew, ...topEntries]) {
+        byId.set(entry.id, entry);
       }
 
-      const stories = Array.from(byId.values()).map((p) =>
-        toRawStory(p, subreddit, category)
+      const stories = Array.from(byId.values()).map((e) =>
+        toRawStory(e, subreddit, category)
       );
 
       logger.info("reddit_collector_done", {
         subreddit,
         newCount: recentNew.length,
-        topCount: topPosts.length,
+        topCount: topEntries.length,
         uniqueCount: stories.length,
       });
 

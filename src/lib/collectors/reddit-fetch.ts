@@ -1,3 +1,4 @@
+import Parser from "rss-parser";
 import { logger } from "../utils/logger";
 
 // Honest, descriptive UA — replace <contact> with your email or GitHub
@@ -6,14 +7,10 @@ const USER_AGENT =
   process.env.REDDIT_USER_AGENT ||
   "story-aggregator/1.0 (personal project; contact: <your-contact-here>)";
 
-const MIN_INTERVAL_MS = 1100; // ~1 req/sec, sequential across ALL subreddits
-const MAX_RETRIES = 4;
+const MIN_INTERVAL_MS = 3500; // ~1 req/sec, sequential across ALL subreddits
+const MAX_RETRIES = 2;
 
 let lastRequestAt = 0;
-// A single module-level promise chain enforces sequential requests even
-// when multiple collectors fire concurrently (e.g. Promise.allSettled over
-// 16 subreddits) — without this, "1 req/sec" would only hold per-collector,
-// not globally, and we'd still hammer Reddit.
 let queue: Promise<void> = Promise.resolve();
 
 function wait(ms: number) {
@@ -32,53 +29,94 @@ async function throttle(): Promise<void> {
   return run;
 }
 
+const parser = new Parser();
+
+export interface RedditRssEntry {
+  id: string; // e.g. "t3_1uxsa46"
+  title: string;
+  author: string; // username, "/u/" prefix stripped
+  link: string;
+  contentHtml: string;
+  publishedAt: string; // ISO timestamp
+}
+
 /**
- * Fetches a Reddit public JSON endpoint (e.g. .../r/nosleep/new.json)
- * with global rate limiting and exponential backoff on 429s.
+ * Fetches a Reddit RSS feed (e.g. old.reddit.com/r/nosleep/new/.rss) with
+ * global rate limiting and exponential backoff on 429s.
+ *
+ * Reddit killed unauthenticated .json access on May 30, 2026. This RSS
+ * path is the replacement — it's still public and unauthenticated, but
+ * unlike .json it does NOT include upvote score or comment count, so
+ * those fields are no longer collected (see reddit-collector.ts).
  *
  * Returns null on unrecoverable failure — callers must treat null as
- * "this subreddit's fetch failed, skip it" and NOT throw, per the
- * requirement that one source failing never stops the whole pipeline run.
+ * "this feed failed, skip it" and NOT throw.
  */
-export async function fetchRedditJson<T = unknown>(
+export async function fetchRedditRss(
   url: string,
   attempt = 1
-): Promise<T | null> {
+): Promise<RedditRssEntry[] | null> {
   await throttle();
 
   try {
     const res = await fetch(url, {
       headers: { "User-Agent": USER_AGENT },
-      // Reddit occasionally hangs rather than erroring; bail after 15s.
       signal: AbortSignal.timeout(15_000),
     });
 
     if (res.status === 429) {
       if (attempt > MAX_RETRIES) {
-        logger.warn("reddit_fetch_giveup_rate_limited", { url, attempt });
+        logger.warn("reddit_rss_giveup_rate_limited", { url, attempt });
         return null;
       }
       const backoffMs = 2 ** attempt * 1000;
-      logger.warn("reddit_rate_limited_backing_off", { url, attempt, backoffMs });
+      logger.warn("reddit_rss_rate_limited_backing_off", { url, attempt, backoffMs });
       await wait(backoffMs);
-      return fetchRedditJson<T>(url, attempt + 1);
+      return fetchRedditRss(url, attempt + 1);
     }
 
     if (res.status === 403 || res.status === 451) {
-      // Blocked outright — retrying won't help, this needs the RSS
-      // fallback discussed in Step 1, not more attempts.
-      logger.error("reddit_fetch_blocked", { url, status: res.status });
+      logger.error("reddit_rss_blocked", { url, status: res.status });
       return null;
     }
 
     if (!res.ok) {
-      logger.error("reddit_fetch_failed", { url, status: res.status });
+      logger.error("reddit_rss_failed", { url, status: res.status });
       return null;
     }
 
-    return (await res.json()) as T;
+    const xml = await res.text();
+    const feed = await parser.parseString(xml);
+
+    return (feed.items || []).map((item) => {
+      // rss-parser normalizes most RSS/Atom fields, but Reddit's Atom
+      // output and library versions vary on exactly which property the
+      // <id> and <author><name> end up on — check the common fallbacks
+      // defensively rather than assuming one shape.
+      const raw = item as unknown as Record<string, unknown>;
+      const rawId =
+        (raw.id as string) || item.guid || item.link || `${item.title}-${item.pubDate}`;
+
+      const rawAuthor = raw.author as unknown;
+      const author =
+        item.creator ||
+        (typeof rawAuthor === "object" && rawAuthor !== null && "name" in rawAuthor
+          ? String((rawAuthor as { name: unknown }).name)
+          : typeof rawAuthor === "string"
+          ? rawAuthor
+          : "unknown");
+
+      return {
+        id: String(rawId),
+        title: item.title || "",
+        author: author.replace(/^\/u\//, ""),
+        link: item.link || "",
+        contentHtml: item.content || (raw["content:encoded"] as string) || item.contentSnippet || "",
+        publishedAt: item.isoDate || item.pubDate || new Date().toISOString(),
+      };
+    });
   } catch (err) {
-    logger.error("reddit_fetch_exception", {
+    logger.error("reddit_rss_fetch_exception", {
       url,
       error: err instanceof Error ? err.message : String(err),
     });

@@ -4,7 +4,7 @@ import { serverEnv } from "@/lib/validation";
 import { logger } from "@/lib/utils/logger";
 
 // Vercel cron endpoints can run up to 60 seconds on the Hobby plan
-export const maxDuration = 60;
+export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
 export async function GET(req: NextRequest) {

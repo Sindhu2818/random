@@ -28,7 +28,7 @@ export interface RawStory {
   url: string;
   content: string;
   createdAt: string; // ISO 8601
-  score: number;
+  score?: number;
   numComments?: number;
   /** Original payload, kept for debugging + reprocessing rejected stories
    *  without re-fetching from the source. */

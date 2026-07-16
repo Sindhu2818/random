@@ -1,3 +1,4 @@
+import { PipelineControls } from "./pipeline-controls";
 import React from "react";
 import { BookOpen, Heart, Archive, Clock, Layers } from "lucide-react";
 
@@ -33,12 +34,15 @@ export function DashboardHeader({ stats }: DashboardHeaderProps) {
           </p>
         </div>
         
-        {stats.lastRunTimestamp && (
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-secondary text-secondary-foreground text-xs font-medium self-start md:self-auto border border-border shadow-xs">
-            <Clock className="w-3.5 h-3.5 text-muted-foreground" />
-            <span>Last collected: <strong className="text-foreground">{formattedLastRun}</strong></span>
-          </div>
-        )}
+        <div className="flex flex-col items-start gap-2 md:items-end">
+          {stats.lastRunTimestamp && (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-secondary text-secondary-foreground text-xs font-medium self-start md:self-auto border border-border shadow-xs">
+              <Clock className="w-3.5 h-3.5 text-muted-foreground" />
+              <span>Last collected: <strong className="text-foreground">{formattedLastRun}</strong></span>
+            </div>
+          )}
+          <PipelineControls />
+        </div>
       </div>
 
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
